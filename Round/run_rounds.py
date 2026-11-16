@@ -1,21 +1,8 @@
 #!/usr/bin/env python3
-"""
-SGLang Multi-Turn Conversation Benchmark (Optimized)
+"""SGLang multi-turn benchmark with TTFT, TPOT, and cache metrics.
 
-优化点：
-1. 修正 Cache 命中率统计：使用增量 token 计算真实本轮命中率。
-2. 增强多轮对话鲁棒性：部分失败时继续运行，使用首个成功回复。
-3. 支持精确 Tokenizer 计数 (--tokenizer)。
-4. 使用 Session 复用连接，提升并发性能。
-5. 预生成 Dummy 文本池，减少 CPU 开销。
-6. TTFT 测量点改为收到第一个 SSE 帧，而非首个 content token。
-7. 支持 --record-response 开关记录流式返回的对话内容，每轮增量保存，Ctrl+C 中断时保存已有数据。
-8. 支持 --increment-tokens 0 时每轮发送相同请求，不累积历史。
-9. 使用 io.StringIO 替代字符串拼接缓存流式响应，提升性能。
-
-注意：获取每请求 kvcache 命中率依赖服务端返回 usage.prompt_tokens_details.cached_tokens，
-需加 --request-usage 并在启动 sglang 服务时加 --enable-cache-report；否则退回用全局指标增量估算。
-PD 分离（经 router）部署时，若 --request-usage 导致请求失败，请关闭该开关（默认关闭）。
+Per-request cache counts require --request-usage and server --enable-cache-report.
+Leave --request-usage disabled if the router does not support stream_options.
 """
 
 import argparse
@@ -33,16 +20,18 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Any, Optional, Tuple
 from dataclasses import dataclass, field
 
+
 @dataclass
 class SingleRequestResult:
     success: bool
     response: Optional[str] = None
     ttft_ms: Optional[float] = None
     total_latency_ms: Optional[float] = None
+    tpot_ms: Optional[float] = None
     error: Optional[str] = None
     output_tokens: int = 0
-    prompt_tokens: Optional[int] = None  # 本次请求输入 prompt token 数（来自 usage.prompt_tokens）
-    cached_tokens: Optional[int] = None  # 本次请求 kvcache 命中 token 数（来自 usage.prompt_tokens_details.cached_tokens）
+    prompt_tokens: Optional[int] = None
+    cached_tokens: Optional[int] = None
     raw_chunks: List[Dict[str, Any]] = field(default_factory=list)
 
 
@@ -56,6 +45,9 @@ class RoundBatchResult:
     avg_ttft_ms: float
     max_ttft_ms: float
     min_ttft_ms: float
+    avg_tpot_ms: float
+    max_tpot_ms: float
+    min_tpot_ms: float
     avg_total_latency_ms: float
     total_time_ms: float
     throughput_rps: float
@@ -80,19 +72,18 @@ class SGLangBatchBenchmark:
 
         self._dummy_pool = None
         self._dummy_pool_len = 0
-        self._text_counter = 0  # 用于生成不同的文本
+        self._text_counter = 0
         self.record_response = record_response
         self.use_fix_prompt = use_fix_prompt
         self.seed = seed
-        self.request_usage = request_usage  # 是否请求 usage chunk（需服务端支持 stream_options.include_usage）
-        # v6: 语料库相关属性
+        self.request_usage = request_usage
         self._corpus_tokens = None
         self._corpus_tokens_len = 0
         self._corpus_file = "./doupocangqiong.txt"
-        self._tokenizer = tokenizer  # 保存 tokenizer 引用
+        self._tokenizer = tokenizer
 
     def _init_dummy_pool(self, max_tokens: int):
-        """v6: 从语料库文件加载并 tokenize"""
+        """Load and tokenize the prompt corpus."""
         if self._tokenizer is None:
             try:
                 from transformers import AutoTokenizer
@@ -108,20 +99,20 @@ class SGLangBatchBenchmark:
         print(f"[v6] Corpus loaded: {self._corpus_tokens_len} tokens from {self._corpus_file}")
 
     def _generate_dummy_text(self, token_len: int, unique_id: int = 0) -> str:
-        """v6: 从语料库中根据种子截取指定 token 数"""
+        """Sample a corpus slice with the requested token length."""
         if self._corpus_tokens is None:
             self._init_dummy_pool(max(token_len, 16000))
 
         if token_len > self._corpus_tokens_len:
             raise ValueError(f"Requested {token_len} tokens, but corpus only has {self._corpus_tokens_len} tokens")
 
-        # 使用 unique_id + counter 确保每个请求的文本都不同
-        seed_offset = (self._text_counter + unique_id) * 7919  # 7919 是质数，减少冲突
+        # Vary the seed across requests and rounds.
+        seed_offset = (self._text_counter + unique_id) * 7919
 
         if self.use_fix_prompt:
             random.seed(self.seed + seed_offset)
         else:
-            random.seed()  # 重置随机种子
+            random.seed()
 
         max_start = self._corpus_tokens_len - token_len
         if max_start <= 0:
@@ -130,26 +121,21 @@ class SGLangBatchBenchmark:
             start = random.randint(0, max_start)
 
         self._text_counter += 1
-        # 精确截取指定 token 数并解码
-
         res = self._tokenizer.decode(self._corpus_tokens[start:start + token_len], skip_special_tokens=True)
-        # print(f"[PROMPT] requested {token_len} tokens, text len: {len(res)}")
 
         return res
 
-    def count_tokens(self, text: str, kind: Optional[str] = "INPUT") -> int:
+    def count_tokens(self, text: str, kind: str = "INPUT") -> int:
         if self._tokenizer:
             token_len = len(self._tokenizer.encode(text))
         else:
             token_len = len(text) // 4
-        if kind is not None:
-            print(f"[{kind}] {token_len} tokens")
+        print(f"[{kind}] {token_len} tokens")
 
         return token_len
 
     def get_server_metrics(self) -> Dict[str, float]:
-        # PD 分离经 router 时，router 的指标端点是 /engine_metrics（聚合各 worker 的 /metrics，
-        # 且把指标名中的 : 替换为 _）；直连 SRT 时用 /metrics。两种都试。
+        # Try router metrics, then direct server metrics.
         for path in ("/engine_metrics", "/metrics"):
             try:
                 resp = self.session.get(f"{self.base_url}{path}", timeout=5)
@@ -163,11 +149,7 @@ class SGLangBatchBenchmark:
 
     def _parse_metrics(self, text: str) -> Dict[str, float]:
         metrics = {}
-        # 注意：
-        # 1. sglang SRT 指标名是 sglang:*（冒号）；经 router /engine_metrics 聚合后冒号被替换为下划线 sglang_*，
-        #    且同一指标可能有多条（不同 source/worker）。这里取所有匹配行的最大值，避免把多个 worker 的
-        #    计数误当作单值（聚合后多个 worker 的 counter 不会自动相加，需累加才准；max 是保守近似）。
-        # 2. 累计计数器名是 *_total 后缀，cache_hit_rate 是 gauge（瞬时值）。
+        # Accept direct (sglang:) and router (sglang_) metric names.
         patterns = {
             'cache_hit_rate': r'sglang[:_]cache_hit_rate\s+([\d.]+)',
             'cached_tokens': r'sglang[:_]cached_tokens_total\s+([\d.eE+]+)',
@@ -177,7 +159,7 @@ class SGLangBatchBenchmark:
             matches = re.findall(pattern, text)
             if matches:
                 try:
-                    # 多条（多 worker）时取和更接近总量；单条时直接取值
+                    # Sum matching worker metrics.
                     metrics[key] = sum(float(m) for m in matches)
                 except ValueError:
                     pass
@@ -198,13 +180,10 @@ class SGLangBatchBenchmark:
             "temperature": temperature,
             "stream": True,
         }
-        # 可选：请求末尾的 usage chunk（含 prompt_tokens_details.cached_tokens），
-        # 用于获取每请求的 kvcache 命中数。需服务端 --enable-cache-report 才会填充 cached_tokens。
-        # 默认关闭，避免不兼容 stream_options 的网关/路由拒绝请求（PD 分离走 router 时尤其注意）。
+        # Opt in because some routers reject stream_options.
         if self.request_usage:
             payload["stream_options"] = {"include_usage": True}
 
-        # Attach routing-key header for DP affinity in multi-turn PD
         headers = {}
         if routing_key is not None:
             headers["x-smg-routing-key"] = routing_key
@@ -217,19 +196,16 @@ class SGLangBatchBenchmark:
         usage_prompt_tokens = None
         error = None
         try:
-            # """
-
             with self.session.post(url, json=payload, headers=headers, stream=True, timeout=3000) as resp:
                 if resp.status_code != 200:
                     error = f"HTTP {resp.status_code}: {resp.text[:200]}"
                     return SingleRequestResult(success=False, error=error)
 
-                # ---------- 修改点：TTFT 记录在收到第一个 SSE 帧时 ----------
                 first_frame_received = False
                 for line in resp.iter_lines():
                     if not line:
                         continue
-                    # 只要收到非空行，立即记录 TTFT（无论内容是什么）
+                    # Measure TTFT at the first nonempty stream line.
                     if not first_frame_received:
                         first_token_time = time.perf_counter()
                         first_frame_received = True
@@ -246,36 +222,41 @@ class SGLangBatchBenchmark:
                             if 'error' in chunk:
                                 error = chunk['error'].get('message', 'Unknown API error')
                                 return SingleRequestResult(success=False, error=error)
-                            # usage chunk（choices 为空数组）携带每请求的 token 统计
                             usage = chunk.get('usage')
                             if usage:
                                 usage_prompt_tokens = usage.get('prompt_tokens')
                                 details = usage.get('prompt_tokens_details') or {}
                                 usage_cached_tokens = details.get('cached_tokens', 0)
-                            # 注意：usage chunk 的 choices 为空数组，直接 [0] 会越界
+                            # Usage-only chunks may have no choices.
                             choices = chunk.get('choices')
                             if choices:
-                                delta = choices[0].get('delta', {})
-                                content = delta.get('content', '')
-                                if content:
-                                    response_buffer.write(content)
+                                delta = choices[0].get('delta') or {}
+                                # Include reasoning in token counts and saved replies.
+                                for key in ('reasoning_content', 'content'):
+                                    text = delta.get(key)
+                                    if text:
+                                        response_buffer.write(text)
                         except json.JSONDecodeError as e:
-                            # 打印解析失败的数据行（可能是 usage chunk 被分帧截断），便于诊断
                             print(f"    [warn] JSON parse failed: {e} | line={data_str[:120]!r}")
                             continue
-            # """
-            # full_response = "diy response !!!"
 
             full_response = response_buffer.getvalue()
             total_time = time.perf_counter() - start_time
             ttft = (first_token_time - start_time) * 1000 if first_token_time else None
             output_tokens = self.count_tokens(full_response, kind="OUTPUT") if full_response else 0
 
+            # Exclude the first output token from TPOT.
+            tpot = None
+            total_latency_ms = total_time * 1000
+            if ttft is not None and output_tokens > 1:
+                tpot = (total_latency_ms - ttft) / (output_tokens - 1)
+
             return SingleRequestResult(
                 success=True,
                 response=full_response,
                 ttft_ms=ttft,
-                total_latency_ms=total_time * 1000,
+                total_latency_ms=total_latency_ms,
+                tpot_ms=tpot,
                 output_tokens=output_tokens,
                 prompt_tokens=usage_prompt_tokens,
                 cached_tokens=usage_cached_tokens if usage_prompt_tokens is not None else None,
@@ -294,20 +275,7 @@ class SGLangBatchBenchmark:
         temperature: float = 0.0,
         routing_keys: Optional[List[Optional[str]]] = None,
     ) -> Tuple[RoundBatchResult, List[Tuple[int, SingleRequestResult]]]:
-        """运行一轮批量请求，每个请求有独立的对话历史
-
-        Args:
-            messages_list: 每个请求的独立对话历史列表
-            batch_size: 批量大小 (可以小于 len(messages_list))
-            max_workers: 最大并发数
-            output_length: 输出 token 数
-            temperature: 采样温度
-            routing_keys: 每个请求的 routing key，用于 DP 亲和
-
-        Returns:
-            batch_result: 本轮统计结果
-            results: List of (original_idx, SingleRequestResult) tuples
-        """
+        """Run independent conversations; return batch stats and indexed responses."""
         workers = max_workers or batch_size
         results: List[Tuple[int, SingleRequestResult]] = []
         start_time = time.perf_counter()
@@ -334,7 +302,7 @@ class SGLangBatchBenchmark:
             for idx, future in futures:
                 try:
                     res = future.result()
-                    results.append((idx, res))  # 保存原始 idx 以便正确更新对话历史
+                    results.append((idx, res))
                 except Exception as e:
                     results.append((idx, SingleRequestResult(success=False, error=str(e))))
 
@@ -354,7 +322,6 @@ class SGLangBatchBenchmark:
         success_count = len(successful)
         failed_count = len(failed)
 
-        # 临时诊断：打印每请求 usage 原始值，用于区分「未拿到 usage」与「真的未命中」
         print()
         for idx, r in results:
             if r.success:
@@ -363,9 +330,7 @@ class SGLangBatchBenchmark:
                 print(f"[Req {idx}] [User {idx}] FAILED: {r.error}")
         print()
 
-        # 优先使用每请求 usage 中的 cached_tokens（精确、按轮归属）：
-        # 命中率 = Σcached / Σprompt。仅当服务端未开 --enable-cache-report 时
-        # cached_tokens 为 None，此时退回用全局计数器 delta 估算。
+        # Prefer per-request usage; otherwise use global counter deltas.
         per_req_cache = [
             (r.cached_tokens, r.prompt_tokens)
             for r in successful
@@ -383,12 +348,17 @@ class SGLangBatchBenchmark:
         if success_count > 0:
             ttfts = [r.ttft_ms for _, r in results if r.success and r.ttft_ms is not None]
             latencies = [r.total_latency_ms for _, r in results if r.success and r.total_latency_ms is not None]
+            tpots = [r.tpot_ms for _, r in results if r.success and r.tpot_ms is not None]
             avg_ttft = statistics.mean(ttfts) if ttfts else 0
             max_ttft = max(ttfts) if ttfts else 0
             min_ttft = min(ttfts) if ttfts else 0
             avg_lat = statistics.mean(latencies) if latencies else 0
+            avg_tpot = statistics.mean(tpots) if tpots else 0
+            max_tpot = max(tpots) if tpots else 0
+            min_tpot = min(tpots) if tpots else 0
         else:
             avg_ttft = max_ttft = min_ttft = avg_lat = 0
+            avg_tpot = max_tpot = min_tpot = 0
 
         throughput = success_count / (total_time_ms / 1000) if total_time_ms > 0 else 0
 
@@ -401,6 +371,9 @@ class SGLangBatchBenchmark:
             avg_ttft_ms=avg_ttft,
             max_ttft_ms=max_ttft,
             min_ttft_ms=min_ttft,
+            avg_tpot_ms=avg_tpot,
+            max_tpot_ms=max_tpot,
+            min_tpot_ms=min_tpot,
             avg_total_latency_ms=avg_lat,
             total_time_ms=total_time_ms,
             throughput_rps=throughput,
@@ -420,26 +393,17 @@ class SGLangBatchBenchmark:
         output_length: int = 32,
         temperature: float = 0.0,
     ) -> Tuple[List[RoundBatchResult], List[List[Dict[str, str]]]]:
-        """运行多轮对话测试，每个请求维护独立的对话历史
-
-        每个请求在每轮都会收到不同的 prompt，但都会继承自己之前的历史
-
-        Returns:
-            results: 每轮的统计结果列表
-            all_messages: 每个用户的完整对话历史列表
-        """
+        """Run multiple rounds; return round stats and full conversation histories."""
         max_needed = max(initial_tokens, increment_tokens)
         max_needed = initial_tokens + increment_tokens * batch_size
         self._init_dummy_pool(max_needed * (rounds + 1))
 
         results = []
-        # 每个请求独立的对话历史列表（用于发送请求）
         all_messages = [[] for _ in range(batch_size)]
-        # 独立的记录列表，累积所有轮次的 user+assistant（用于 record_response）
+        # Keep full recordings even when request history resets.
         recorded_messages = [[] for _ in range(batch_size)]
         total_input_tokens_list = [0] * batch_size
-        new_input_tokens_list = [0] * batch_size
-        # 每个对话一个固定的 routing_key，保证同一对话所有轮次路由到同一 DP rank
+        # Keep each conversation on the same DP rank across rounds.
         routing_keys = [f"{idx}" for idx in range(batch_size)]
         current_user_len = initial_tokens
 
@@ -450,16 +414,14 @@ class SGLangBatchBenchmark:
             for idx in range(batch_size):
                 user_content = self._generate_dummy_text(initial_tokens, unique_id=idx)
                 fixed_user_contents.append("summarise the flowing text:" + user_content)
-                new_input_tokens_list[idx] = self.count_tokens(fixed_user_contents[idx], kind=None)
-                total_input_tokens_list[idx] = new_input_tokens_list[idx]
+                total_input_tokens_list[idx] += self.count_tokens(user_content, kind="INPUT")
+            print()
 
         for round_num in range(1, rounds + 1):
-            # 为每个请求生成不同的 user message
             user_contents = []
             if no_increment:
                 for idx in range(batch_size):
                     all_messages[idx] = [{"role": "user", "content": fixed_user_contents[idx]}]
-                    # 记录每轮的 user 消息
                     recorded_messages[idx].append({"role": "user", "content": fixed_user_contents[idx]})
             else:
                 for idx in range(batch_size):
@@ -467,15 +429,8 @@ class SGLangBatchBenchmark:
                     user_contents.append("summarise the flowing:" + user_content)
                     all_messages[idx].append({"role": "user", "content": user_content})
                     recorded_messages[idx].append({"role": "user", "content": user_content})
-                    new_input_tokens_list[idx] = self.count_tokens(user_content, kind=None)
-                    total_input_tokens_list[idx] += new_input_tokens_list[idx]
-
-            # 输入包含该用户的历史 user/assistant 消息；本轮回复尚未加入。
-            # 本地累计计数不包含服务端 chat template 的额外开销。
-            for idx in range(batch_size):
-                print(f"[Round {round_num:2d}] [User {idx}] [INPUT] ~{total_input_tokens_list[idx]} tokens "
-                      f"(new user: {new_input_tokens_list[idx]} tokens)")
-            print()
+                    total_input_tokens_list[idx] += self.count_tokens(user_content, kind="INPUT")
+                print()
 
             batch_result, individual_results = self.run_batch_round(
                 messages_list=all_messages,
@@ -485,17 +440,16 @@ class SGLangBatchBenchmark:
                 temperature=temperature,
                 routing_keys=routing_keys,
             )
+            time.sleep(2)
             batch_result.round_num = round_num
-            # 每轮单个请求的累积输入 token 数，与 batch_size 无关
+            # Report user 0's context size, excluding chat-template overhead.
             batch_result.total_input_tokens = int(total_input_tokens_list[0])
             results.append(batch_result)
 
-            # 更新每个请求的对话历史
             successful = [r for _, r in individual_results if r.success]
             if successful:
                 if no_increment:
-                    # no_increment 模式下不累积到 all_messages（下轮会重置），
-                    # 但记录 assistant 回复到 recorded_messages
+                    # Record replies without adding them to the next request.
                     for idx, res in individual_results:
                         if res.success and res.response:
                             recorded_messages[idx].append({"role": "assistant", "content": res.response})
@@ -506,8 +460,7 @@ class SGLangBatchBenchmark:
                             recorded_messages[idx].append({"role": "assistant", "content": res.response})
                             total_input_tokens_list[idx] += res.output_tokens
                 total_input_tokens_dis = sum(total_input_tokens_list)
-                print(f"[Round {round_num:2d}] Success. Total context across {batch_size} users "
-                      f"~{int(total_input_tokens_dis)} tokens.")
+                print(f"[Round {round_num:2d}] Success. Total context ~{int(total_input_tokens_dis)} tokens.")
             else:
                 print(f"[Round {round_num:2d}] CRITICAL: All requests failed. Stopping test.")
                 for idx, res in individual_results:
@@ -522,22 +475,23 @@ class SGLangBatchBenchmark:
                 _shutdown_messages = [list(msgs) for msgs in recorded_messages]
                 save_conversations(recorded_messages, _shutdown_conversation_dir)
 
-        # 返回 recorded_messages 以便 main 中保存完整对话
         return results, recorded_messages
 
     def _print_batch_result(self, result: RoundBatchResult):
         status = f"{result.successful_requests}/{result.batch_size} succ"
         print(f"[Round {result.round_num:2d}] {status} | "
-              f"Total Input (User 0): ~{result.total_input_tokens:6d} tok | "
-              f"Avg TTFT: {result.avg_ttft_ms:8.2f} ms | "
-              f"Max TTFT: {result.max_ttft_ms:8.2f} ms | "
-              f"Throughput: {result.throughput_rps:6.2f} req/s | "
-              f"Cache Hit: {result.cache_hit_rate*100:5.1f}% | "
-              f"Cached: {result.cached_tokens_delta:6d}/{result.total_prompt_tokens_delta:6d} tok")
+            f"Total Input: {result.total_input_tokens:6d} tok | "
+            f"Avg TTFT: {result.avg_ttft_ms:8.2f} ms | "
+            f"Max TTFT: {result.max_ttft_ms:8.2f} ms | "
+            f"Avg TPOT: {result.avg_tpot_ms:7.2f} ms | "
+            f"Max TPOT: {result.max_tpot_ms:7.2f} ms | "
+            f"Throughput: {result.throughput_rps:6.2f} req/s | "
+            f"Cache Hit: {result.cache_hit_rate*100:5.1f}% | "
+            f"Cached: {result.cached_tokens_delta:6d}/{result.total_prompt_tokens_delta:6d} tok")
 
 
 def save_conversations(all_messages: List[List[Dict[str, str]]], conversation_dir: str):
-    """将所有用户的对话历史保存到文件"""
+    """Save each user's conversation to a separate file."""
     if not all_messages:
         return
     os.makedirs(conversation_dir, exist_ok=True)
@@ -561,7 +515,7 @@ def save_conversations(all_messages: List[List[Dict[str, str]]], conversation_di
         print(f"对话记录已保存: {filepath}")
 
 
-# 全局变量，用于信号处理时保存已有数据
+# Snapshot of completed rounds for interrupt-time saving.
 _shutdown_messages: List[List[Dict[str, str]]] = []
 _shutdown_conversation_dir = "conversations"
 _shutdown_save_enabled = False
@@ -654,7 +608,7 @@ def main():
     end_total = time.perf_counter()
 
     print("\n" + "=" * 80)
-    print("Summary (Using Incremental Cache Hit Rate)")
+    print("Summary (Using Incremental Cache Hit Rate, with TPOT)")
     print("=" * 80)
 
     successful_rounds = [r for r in results if r.successful_requests > 0]
@@ -662,10 +616,13 @@ def main():
         avg_ttft = statistics.mean(r.avg_ttft_ms for r in successful_rounds)
         avg_throughput = statistics.mean(r.throughput_rps for r in successful_rounds)
         avg_cache = statistics.mean(r.cache_hit_rate for r in successful_rounds)
+        tpot_rounds = [r for r in successful_rounds if r.avg_tpot_ms > 0]
+        avg_tpot = statistics.mean(r.avg_tpot_ms for r in tpot_rounds) if tpot_rounds else 0.0
         total_success = sum(r.successful_requests for r in results)
         total_fail = sum(r.failed_requests for r in results)
         print(f"Total Time: {end_total - start_total:.2f} s")
         print(f"Average TTFT (across rounds): {avg_ttft:.2f} ms")
+        print(f"Average TPOT (across rounds): {avg_tpot:.2f} ms/token")
         print(f"Average Throughput: {avg_throughput:.2f} req/s")
         print(f"Average Cache Hit Rate (real per-round): {avg_cache*100:.1f}%")
         print(f"Total successful requests: {total_success}")
@@ -675,14 +632,17 @@ def main():
         print("  (请查看上方 CRITICAL 分支打印的具体错误)")
 
     print("\nDetailed Results (per round):")
-    print("-" * 100)
-    print(f"{'Round':>6} | {'Input(User 0)':>13} | {'Succ/Total':>10} | {'Avg TTFT':>10} | {'Max TTFT':>10} | {'Throughput':>10} | {'Cache Hit':>10} | {'Cached/Prompt':>15}")
-    print("-" * 100)
+    print("-" * 150)
+    print(f"{'Round':>6} | {'Total Input':>12} | {'Succ/Total':>10} | {'Avg TTFT':>10} | {'Max TTFT':>10} | "
+        f"{'Avg TPOT':>10} | {'Max TPOT':>10} | {'Throughput':>10} | {'Cache Hit':>10} | {'Cached/Prompt':>15}")
+    print("-" * 150)
     for r in results:
-        print(f"{r.round_num:6d} | {r.total_input_tokens:13d} | {r.successful_requests:3d}/{r.batch_size:3d}    | "
-              f"{r.avg_ttft_ms:10.2f} | {r.max_ttft_ms:10.2f} | {r.throughput_rps:10.2f} | "
-              f"{r.cache_hit_rate*100:9.1f}% | {r.cached_tokens_delta:6d}/{r.total_prompt_tokens_delta:6d}")
-    print("-" * 100)
+        print(f"{r.round_num:6d} | {r.total_input_tokens:12d} | {r.successful_requests:3d}/{r.batch_size:3d}    | "
+            f"{r.avg_ttft_ms:10.2f} | {r.max_ttft_ms:10.2f} | "
+            f"{r.avg_tpot_ms:10.2f} | {r.max_tpot_ms:10.2f} | "
+            f"{r.throughput_rps:10.2f} | "
+            f"{r.cache_hit_rate*100:9.1f}% | {r.cached_tokens_delta:6d}/{r.total_prompt_tokens_delta:6d}")
+    print("-" * 150)
 
     if args.output_json:
         output_data = {
@@ -693,6 +653,10 @@ def main():
                     "total_input_tokens": r.total_input_tokens,
                     "avg_ttft_ms": r.avg_ttft_ms,
                     "max_ttft_ms": r.max_ttft_ms,
+                    "min_ttft_ms": r.min_ttft_ms,
+                    "avg_tpot_ms": r.avg_tpot_ms,
+                    "max_tpot_ms": r.max_tpot_ms,
+                    "min_tpot_ms": r.min_tpot_ms,
                     "throughput_rps": r.throughput_rps,
                     "cache_hit_rate": r.cache_hit_rate,
                     "cached_tokens_delta": r.cached_tokens_delta,
