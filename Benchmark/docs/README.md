@@ -23,6 +23,24 @@ export LD_LIBRARY_PATH="$NIDS_SDK/lib:$NIDS_SDK/lib64${LD_LIBRARY_PATH:+:$LD_LIB
 ./build/nids_kv_benchmark --help
 ```
 
+### 找不到 `rdma-targets.cmake`
+
+如果错误路径是 `nids_aiv_roce/build/rdma-config.cmake`，说明 CMake 选中了 SDK 的构建目录。安装步骤会把 `rdma-targets.cmake` 和安装版 `rdma-config.cmake` 一起放到 SDK 安装前缀的 `lib/cmake/rdma` 或 `lib64/cmake/rdma`。
+
+SDK 已经编译完成时，可以用 CMake 3.15 或更新版本安装现有产物，并覆盖 benchmark 缓存中的 `rdma_DIR`。在 `LLMTest/Benchmark` 目录执行下列命令，沿用上文的 `NIDS_SOURCE` 和 `NIDS_SDK`。
+
+```bash
+cmake --install "$NIDS_SOURCE/build" --prefix "$NIDS_SDK"
+rdma_package="$NIDS_SDK/lib/cmake/rdma"
+if [ -f "$NIDS_SDK/lib64/cmake/rdma/rdma-targets.cmake" ]; then
+  rdma_package="$NIDS_SDK/lib64/cmake/rdma"
+fi
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -Drdma_DIR="$rdma_package"
+cmake --build build -j
+```
+
+如果 SDK 还未编译，先按上面的 `scripts/build.sh --install` 步骤构建和安装。配置成功后，`NIDS SDK package` 会显示本次实际使用的目录。
+
 ## 真实盘框 GET 批大小扫描
 
 用 NPU 0 从真实盘框读取 KV Cache，对比每批 1、4、16 个逻辑键的吞吐和 p99 延迟。本例固定最多 2 批在飞。每个键包含 4 层数据，每层 K、V 各 128 KiB，因此每键为 1 MiB，分成 8 个 SDK 数据 entry。
