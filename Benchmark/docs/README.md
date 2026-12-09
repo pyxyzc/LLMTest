@@ -64,6 +64,25 @@ cmake --build build -j
 
 打开 `results/nids-real-get-sweep/` 下的 `batch-1/summary-1.json`、`batch-4/summary-1.json` 和 `batch-16/summary-1.json`。先确认 `verified` 为 `true`，再比较 `items_per_second`、`effective_gib_per_second` 和 `p99_ms`。如果从 batch 4 增大到 batch 16 后吞吐提升有限而 p99 上升明显，可以围绕 batch 4 增加重复轮次。字段口径、故障定位和 GIDS 对照见 [结果解读](results.md)。
 
+## 八卡并行 GET
+
+在 `LLMTest/Benchmark` 运行以下命令，沿用现有的 `rdma_example.cfg` 和 `rdma_endpoint.cfg`。当可见的 NPU 逻辑编号为 0–7，且 endpoint 文件包含这些编号的 `dpu_config` 时，`--device all_devices` 会按卡号去重，为每张卡并行启动一个进程。
+
+```bash
+./build/nids_kv_benchmark \
+  --config /path/to/rdma_example.cfg \
+  --endpoint /path/to/rdma_endpoint.cfg \
+  --device all_devices --deployment-label real-shelf-eight-npu \
+  --operation get --batch-size 1 --inflight-batches 1 \
+  --layers 4 --region-bytes 131072,131072 \
+  --warmup-seconds 2 --duration-seconds 10 --repeats 1 \
+  --cleanup --output results/nids-get-8npu
+```
+
+将两个配置路径换成已有文件路径，`--output` 使用一个新目录。每个批大小和轮次都等所有卡完成准备及预热，再按同一个单调时钟起点开始测量。各卡排空在途任务后，再执行本轮的测后校验与清理。`--batch-size`、`--inflight-batches` 和 PUT 批数上限均按卡生效。
+
+`results/nids-get-8npu/batch-1/summary-1.json` 给出本轮八卡总吞吐和合并后的延迟分位数。`device-0/` 至 `device-7/` 分别保存各卡结果，同级的 `device-0.log` 至 `device-7.log` 保存各卡日志。任一卡失败时，整个命令返回非零退出码。汇总的计时口径见 [结果解读](results.md#多卡汇总)。
+
 ## 用 NIDS 仓内 mock 联调
 
 按 NIDS SDK 仓库的 `server/README.md` 启动仓内 mock，将 `mock-endpoint.cfg` 指向该进程的实际监听地址。下面的 Client 命令使用逐键 EXISTS，验证同一批中的命中和未命中结果。

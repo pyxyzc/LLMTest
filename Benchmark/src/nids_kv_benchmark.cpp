@@ -1,3 +1,4 @@
+#include "benchmark_devices.h"
 #include "benchmark_report.h"
 
 #include <acl/acl.h>
@@ -168,6 +169,7 @@ public:
         const bool put = options_.operation == Operation::Put;
         const bool get = options_.operation == Operation::Get;
         Window warmup, measured;
+        std::optional<Clock::time_point> measurementStart;
         std::string error;
         try {
             if (put) {
@@ -204,8 +206,10 @@ public:
                 for (size_t slot = 0; slot < options_.inflight; ++slot) Fill(slot, batch, true);
             }
             lastRead.assign(options_.inflight, {});
+            measurementStart = BeginMeasurement(options_, batch, repeat);
             measured = Measure(batch, options_.durationSeconds, measuredKeys, fixtures,
-                               repeat, false, lastRead);
+                               repeat, false, lastRead, measurementStart);
+            EndMeasurement(options_, batch, repeat);
             CheckWindow(measured, "measurement");
             if (measured.samples.empty()) throw std::runtime_error("measurement completed zero batches");
 
@@ -236,11 +240,14 @@ public:
         for (const auto& sample : warmup.samples) WriteSample(samples, sample, "warmup");
         for (const auto& sample : measured.samples) WriteSample(samples, sample, "measurement");
         samples.close();
+        const WorkerResult result{measured.seconds, error.empty(), Summarize(measured)};
+        const uint64_t measurementStartNs = measurementStart ? Ns(measurementStart->time_since_epoch()) : 0;
         WriteSummary(directory / ("summary-" + std::to_string(repeat) + ".json"), options_,
-                     batch, repeat, ObjectBytes(), measured, error.empty(), error);
+                     batch, repeat, ObjectBytes(), result, error, measurementStartNs);
         std::cout << "batch_size=" << batch << " repeat=" << repeat << " measured_batches="
                   << measured.samples.size() << " elapsed_seconds=" << measured.seconds
                   << " verified=" << std::boolalpha << error.empty() << std::endl;
+        PublishWorkerResult(options_, batch, repeat, result);
         if (!error.empty()) throw std::runtime_error(error);
     }
 
@@ -496,7 +503,8 @@ private:
 
     Window Measure(size_t batch, double seconds, const std::vector<std::vector<BlockKey>>& writes,
                    const std::vector<std::vector<BlockKey>>& fixtures, size_t repeat, bool warmup,
-                   std::vector<std::vector<size_t>>& lastRead)
+                   std::vector<std::vector<size_t>>& lastRead,
+                   std::optional<Clock::time_point> scheduledStart = std::nullopt)
     {
         Window window;
         if (seconds == 0 || (options_.operation == Operation::Put && writes.empty())) return window;
@@ -506,7 +514,7 @@ private:
         for (size_t slot = 0; slot < options_.inflight; ++slot) slots.push_back(slot);
         size_t sequence = 0;
         bool failed = false;
-        const auto epoch = Clock::now();
+        const auto epoch = scheduledStart.value_or(Clock::now());
         const auto canSubmit = [&] {
             return !failed && (options_.operation != Operation::Put || sequence < writes.size()) &&
                    std::chrono::duration<double>(Clock::now() - epoch).count() < seconds;
@@ -681,7 +689,9 @@ int main(int argc, char** argv)
         return 0;
     }
     try {
-        nids_bench::Run(nids_bench::ParseOptions(argc, argv));
+        const auto options = nids_bench::ParseOptions(argc, argv);
+        if (options.allDevices) return nids_bench::RunAllDevices(argc, argv, options);
+        nids_bench::Run(options);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "nids_kv_benchmark: " << error.what() << '\n';

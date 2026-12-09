@@ -39,7 +39,15 @@ jq -s -r '
 
 先选 `verified=true` 的轮次，并核对成功批次数。样本数较少时，p99 可能直接取该轮最大批延迟。比较不同批大小时固定对象布局、在飞批数和 wait mode。如果更大的批次只带来少量吞吐增益，却明显抬高 p99，可以选延迟更低的批大小做重复验证。
 
+## 多卡汇总
+
+使用 `--device all_devices` 时，每个批大小和轮次共有一个测量起点。所有卡完成准备和预热后按该起点开始测量，排空在途任务后再进行测后校验和清理。worker 等待阶段放行的超时为 160 秒。组汇总写在输出根目录的 `batch-<N>/summary-<R>.json`，各卡的对应汇总和样本保存在 `device-<ID>/batch-<N>/`。
+
+组汇总的 `elapsed_seconds` 从公共测量起点算到最后一张卡排空在途任务。`items_per_second` 是各卡成功逻辑键数之和除以这个共同用时，PUT/GET 再按对象大小换算为 `effective_gib_per_second`。`p50_ms`、`p95_ms` 和 `p99_ms` 由各卡所有成功测量批次的延迟样本统一计算。仅当参与该轮的所有卡均通过测量和校验时，汇总的 `verified` 才为 `true`。
+
 ## 对照 GIDS 结果
+
+GIDS 附件 `benchmark(1).py` 的多卡用法是每张 GPU 启动一个 worker，通过 `--workers` 指定进程数、`--worker-id` 区分进程，并共用 `--barrier-dir`。每轮在准备、预热完成后先等所有 worker 到齐，以最后到达时间加 500 ms 作为放行时刻。测量结束后再次同步，然后执行测后校验。附件的输出粒度为逐 worker，每轮汇总记录 `measurement_start_monotonic_ns`。NIDS 的 `--device all_devices` 负责启动各卡进程并生成组汇总。
 
 1. 对齐逻辑对象大小、层数、每层 region 大小、键数、在飞批数、预热和测量窗口。PUT 还要对齐写入批数上限及实际时长。GIDS 的 78 层配置可映射为 NIDS 的 `--layers 78`，以 `probe_mooncake.py` 中的 `KV_BYTES` 和向上按 512 B 对齐后的 `INDEX_BYTES` 设置 `--region-bytes`。
 2. 统一 GiB/s 的字节口径。NIDS 的 `object_bytes` 是层数乘以各 region 的配置字节之和。若 GIDS 的 `OBJECT_BYTES` 按对齐前字节统计，可以用双方的 `items_per_second` 乘以相同的逻辑对象字节数重新计算。

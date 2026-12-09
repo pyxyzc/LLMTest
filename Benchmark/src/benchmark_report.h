@@ -20,6 +20,8 @@ struct Options {
     std::string deploymentLabel;
     std::filesystem::path output;
     uint32_t device = 0;
+    bool allDevices = false;
+    std::filesystem::path workerGroup;
     std::optional<uint32_t> kvnsid;
     std::vector<size_t> batchSizes{16};
     std::vector<size_t> regionBytes{131072, 131072};
@@ -61,13 +63,35 @@ struct Window {
     double seconds = 0;
 };
 
+struct WindowStats {
+    size_t batches = 0;
+    uint64_t successfulKeys = 0;
+    uint64_t sdkCalls = 0;
+    uint64_t requestEntries = 0;
+    uint64_t expectedHits = 0;
+    size_t timeouts = 0;
+    size_t existsMismatches = 0;
+    std::vector<uint64_t> latencies;
+};
+
+struct WorkerResult {
+    double seconds = 0;
+    bool verified = false;
+    WindowStats stats;
+};
+
 Options ParseOptions(int argc, char** argv);
 void PrintUsage(std::ostream& out);
 const char* OperationName(Operation operation);
 void WriteSample(std::ostream& out, const Sample& sample, const char* phase);
+WindowStats Summarize(const Window& window);
+void MergeStats(WindowStats& totals, WindowStats&& worker);
+void WriteWorkerResult(const std::filesystem::path& path, const WorkerResult& result);
+WorkerResult ReadWorkerResult(const std::filesystem::path& path);
 void WriteSummary(const std::filesystem::path& path, const Options& options,
-                  size_t batchSize, size_t repeat, size_t objectBytes, const Window& window,
-                  bool verified, const std::string& error);
+                  size_t batchSize, size_t repeat, size_t objectBytes, const WorkerResult& result,
+                  const std::string& error, uint64_t measurementStartNs = 0,
+                  const std::vector<uint32_t>& devices = {});
 std::string JsonString(std::string_view value);
 
 }  // namespace nids_bench

@@ -43,6 +43,7 @@ find_package(Threads REQUIRED)
 
 add_executable(nids_kv_benchmark
     src/nids_kv_benchmark.cpp
+    src/benchmark_devices.cpp
     src/benchmark_report.cpp
 )
 target_compile_features(nids_kv_benchmark PRIVATE cxx_std_17)

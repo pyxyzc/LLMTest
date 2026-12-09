@@ -8,6 +8,7 @@
 #include <limits>
 #include <ostream>
 #include <stdexcept>
+#include <utility>
 
 namespace nids_bench {
 namespace {
@@ -142,7 +143,7 @@ void PrintUsage(std::ostream& out)
         << "                         --deployment-label LABEL --output DIRECTORY [OPTIONS]\n"
         << "\n"
         << "Operations: put, get, exists-native (prefix), exists-per-key\n"
-        << "  --device ID              Ascend logical device (default 0)\n"
+        << "  --device ID|all_devices  Ascend logical device (default 0) or all configured devices\n"
         << "  --kvnsid ID              Override the 32-bit KV namespace\n"
         << "  --batch-size N[,N...]    Logical keys per batch (default 16)\n"
         << "  --inflight-batches N     Concurrent logical batches (default 1, EXISTS requires 1)\n"
@@ -187,10 +188,15 @@ Options ParseOptions(int argc, char** argv)
         } else if (option == "--output") {
             options.output = value;
         } else if (option == "--device") {
-            options.device = ParseUnsigned<uint32_t>(option, value);
-            if (options.device > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
-                throw Invalid(option, "exceeds the logical device ID range");
+            options.allDevices = value == "all_devices";
+            if (!options.allDevices) {
+                options.device = ParseUnsigned<uint32_t>(option, value);
+                if (options.device > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+                    throw Invalid(option, "exceeds the logical device ID range");
+                }
             }
+        } else if (option == "--worker-group") {
+            options.workerGroup = value;
         } else if (option == "--kvnsid") {
             options.kvnsid = ParseUnsigned<uint32_t>(option, value);
         } else if (option == "--batch-size") {
@@ -251,6 +257,9 @@ Options ParseOptions(int argc, char** argv)
     if (IsExists(options.operation) && options.inflight != 1) {
         throw Invalid("--inflight-batches", "must be 1 for EXISTS operations");
     }
+    if (options.allDevices && !options.workerGroup.empty()) {
+        throw Invalid("--worker-group", "requires a single logical device");
+    }
     ValidateSizes(options);
     return options;
 }
@@ -302,33 +311,95 @@ void WriteSample(std::ostream& out, const Sample& sample, const char* phase)
     }
 }
 
-void WriteSummary(const std::filesystem::path& path, const Options& options,
-                  size_t batchSize, size_t repeat, size_t objectBytes, const Window& window,
-                  bool verified, const std::string& error)
+WindowStats Summarize(const Window& window)
 {
-    std::vector<uint64_t> latencies;
-    latencies.reserve(window.samples.size());
-    uint64_t keys = 0;
-    uint64_t calls = 0;
-    uint64_t entries = 0;
-    uint64_t expectedHits = 0;
-    size_t timeouts = 0;
-    size_t mismatches = 0;
+    WindowStats stats;
+    stats.batches = window.samples.size();
+    stats.latencies.reserve(stats.batches);
     for (const Sample& sample : window.samples) {
-        timeouts += sample.timeout;
-        mismatches += sample.existsMismatch;
+        stats.timeouts += sample.timeout;
+        stats.existsMismatches += sample.existsMismatch;
         if (!sample.error.empty()) {
             continue;
         }
-        latencies.push_back(sample.latencyNs);
-        keys += sample.keys;
-        calls += sample.sdkCalls;
-        entries += sample.requestEntries;
-        expectedHits += sample.expectedHits;
+        stats.latencies.push_back(sample.latencyNs);
+        stats.successfulKeys += sample.keys;
+        stats.sdkCalls += sample.sdkCalls;
+        stats.requestEntries += sample.requestEntries;
+        stats.expectedHits += sample.expectedHits;
     }
+    return stats;
+}
+
+void MergeStats(WindowStats& totals, WindowStats&& worker)
+{
+    totals.batches += worker.batches;
+    totals.successfulKeys += worker.successfulKeys;
+    totals.sdkCalls += worker.sdkCalls;
+    totals.requestEntries += worker.requestEntries;
+    totals.expectedHits += worker.expectedHits;
+    totals.timeouts += worker.timeouts;
+    totals.existsMismatches += worker.existsMismatches;
+    if (totals.latencies.empty()) {
+        totals.latencies = std::move(worker.latencies);
+    } else {
+        totals.latencies.insert(totals.latencies.end(), worker.latencies.begin(), worker.latencies.end());
+    }
+}
+
+void WriteWorkerResult(const std::filesystem::path& path, const WorkerResult& result)
+{
+    const WindowStats& stats = result.stats;
+    std::ofstream out(path);
+    out << std::setprecision(std::numeric_limits<double>::max_digits10) << result.seconds << ' '
+        << result.verified << ' ' << stats.batches << ' ' << stats.successfulKeys << ' '
+        << stats.sdkCalls << ' ' << stats.requestEntries << ' ' << stats.expectedHits << ' '
+        << stats.timeouts << ' ' << stats.existsMismatches << ' ' << stats.latencies.size() << '\n';
+    for (uint64_t latency : stats.latencies) {
+        out << latency << '\n';
+    }
+    out.close();
+    if (!out) {
+        throw std::runtime_error("could not write worker results " + path.string());
+    }
+}
+
+WorkerResult ReadWorkerResult(const std::filesystem::path& path)
+{
+    WorkerResult result;
+    WindowStats& stats = result.stats;
+    size_t successfulBatches = 0;
+    std::ifstream in(path);
+    const auto invalid = [&path] { return std::runtime_error("invalid worker results " + path.string()); };
+    if (!(in >> result.seconds >> result.verified >> stats.batches >> stats.successfulKeys >>
+          stats.sdkCalls >> stats.requestEntries >> stats.expectedHits >> stats.timeouts >>
+          stats.existsMismatches >> successfulBatches) || !std::isfinite(result.seconds) ||
+        result.seconds < 0 || successfulBatches > stats.batches) {
+        throw invalid();
+    }
+    for (size_t i = 0; i < successfulBatches; ++i) {
+        uint64_t latency = 0;
+        if (!(in >> latency)) {
+            throw invalid();
+        }
+        stats.latencies.push_back(latency);
+    }
+    if (!(in >> std::ws).eof()) {
+        throw invalid();
+    }
+    return result;
+}
+
+void WriteSummary(const std::filesystem::path& path, const Options& options,
+                  size_t batchSize, size_t repeat, size_t objectBytes, const WorkerResult& result,
+                  const std::string& error, uint64_t measurementStartNs,
+                  const std::vector<uint32_t>& devices)
+{
+    const WindowStats& stats = result.stats;
+    auto latencies = stats.latencies;
     std::sort(latencies.begin(), latencies.end());
-    const auto failed = window.samples.size() - latencies.size();
-    const double itemRate = window.seconds > 0 ? static_cast<double>(keys) / window.seconds : 0;
+    const auto failed = stats.batches - latencies.size();
+    const double itemRate = result.seconds > 0 ? static_cast<double>(stats.successfulKeys) / result.seconds : 0;
     const double gibRate = IsExists(options.operation) ? 0 :
                            itemRate * static_cast<double>(objectBytes) / kBytesPerGiB;
 
@@ -342,21 +413,31 @@ void WriteSummary(const std::filesystem::path& path, const Options& options,
         << ",\n  \"inflight_batches\": " << options.inflight
         << ",\n  \"object_bytes\": " << objectBytes
         << ",\n  \"exists_hit_ratio\": " << options.hitRatio
-        << ",\n  \"elapsed_seconds\": " << window.seconds
-        << ",\n  \"batches\": " << window.samples.size()
+        << ",\n  \"elapsed_seconds\": " << result.seconds
+        << ",\n  \"batches\": " << stats.batches
         << ",\n  \"successful_batches\": " << latencies.size()
         << ",\n  \"failed_batches\": " << failed
-        << ",\n  \"successful_items\": " << keys
+        << ",\n  \"successful_items\": " << stats.successfulKeys
         << ",\n  \"items_per_second\": " << itemRate
         << ",\n  \"effective_gib_per_second\": " << gibRate
-        << ",\n  \"sdk_calls\": " << calls
-        << ",\n  \"request_entries\": " << entries
-        << ",\n  \"exists_hit_keys\": " << expectedHits
-        << ",\n  \"exists_mismatches\": " << mismatches
-        << ",\n  \"timeouts\": " << timeouts
-        << ",\n  \"verified\": " << JsonBool(verified)
-        << ",\n  \"error\": " << JsonString(error)
-        << ",\n  \"p50_ms\": ";
+        << ",\n  \"sdk_calls\": " << stats.sdkCalls
+        << ",\n  \"request_entries\": " << stats.requestEntries
+        << ",\n  \"exists_hit_keys\": " << stats.expectedHits
+        << ",\n  \"exists_mismatches\": " << stats.existsMismatches
+        << ",\n  \"timeouts\": " << stats.timeouts
+        << ",\n  \"verified\": " << JsonBool(result.verified)
+        << ",\n  \"error\": " << JsonString(error);
+    if (measurementStartNs != 0) {
+        out << ",\n  \"measurement_start_monotonic_ns\": \"" << measurementStartNs << '"';
+    }
+    if (!devices.empty()) {
+        out << ",\n  \"devices\": [" << devices.front();
+        for (size_t i = 1; i < devices.size(); ++i) {
+            out << ", " << devices[i];
+        }
+        out << ']';
+    }
+    out << ",\n  \"p50_ms\": ";
     WritePercentile(out, latencies, 50);
     out << ",\n  \"p95_ms\": ";
     WritePercentile(out, latencies, 95);
