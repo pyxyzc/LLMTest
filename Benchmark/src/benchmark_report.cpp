@@ -1,0 +1,372 @@
+#include "benchmark_report.h"
+
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <ostream>
+#include <stdexcept>
+
+namespace nids_bench {
+namespace {
+
+constexpr uint64_t kIoAlignment = 512;
+constexpr uint64_t kObjectByteLimit = uint64_t{1} << 32;
+constexpr double kNsPerMs = 1'000'000.0;
+constexpr double kBytesPerGiB = 1'073'741'824.0;
+
+std::invalid_argument Invalid(std::string_view option, std::string_view reason)
+{
+    return std::invalid_argument(std::string(option) + " " + std::string(reason));
+}
+
+template <typename T>
+T ParseUnsigned(std::string_view option, std::string_view value, T minimum = 0)
+{
+    T result = 0;
+    const char* end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, result);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || result < minimum) {
+        throw Invalid(option, minimum == 0 ? "requires an unsigned integer" :
+                                             "requires a positive integer");
+    }
+    return result;
+}
+
+double ParseNumber(std::string_view option, std::string_view value)
+{
+    size_t consumed = 0;
+    double result = 0;
+    try {
+        result = std::stod(std::string(value), &consumed);
+    } catch (const std::logic_error&) {
+        throw Invalid(option, "requires a finite number");
+    }
+    if (consumed != value.size() || !std::isfinite(result)) {
+        throw Invalid(option, "requires a finite number");
+    }
+    return result;
+}
+
+std::vector<size_t> ParseSizes(std::string_view option, std::string_view value)
+{
+    std::vector<size_t> sizes;
+    for (;;) {
+        const size_t comma = value.find(',');
+        sizes.push_back(ParseUnsigned<size_t>(option, value.substr(0, comma), 1));
+        if (comma == std::string_view::npos) {
+            return sizes;
+        }
+        value.remove_prefix(comma + 1);
+    }
+}
+
+Operation ParseOperation(std::string_view value)
+{
+    for (Operation op : {Operation::Put, Operation::Get, Operation::ExistsNative,
+                         Operation::ExistsPerKey}) {
+        if (value == OperationName(op)) {
+            return op;
+        }
+    }
+    throw Invalid("--operation", "must be put, get, exists-native, or exists-per-key");
+}
+
+bool IsExists(Operation op)
+{
+    return op == Operation::ExistsNative || op == Operation::ExistsPerKey;
+}
+
+void ValidateSizes(const Options& options)
+{
+    if (options.regionBytes.size() > 2) {
+        throw Invalid("--region-bytes", "requires one or two region sizes");
+    }
+    uint64_t layerBytes = 0;
+    for (size_t region : options.regionBytes) {
+        if (region % kIoAlignment != 0) {
+            throw Invalid("--region-bytes", "requires 512-byte alignment");
+        }
+        if (region > kObjectByteLimit - layerBytes) {
+            throw Invalid("--region-bytes", "exceeds the 32-bit storage offset range");
+        }
+        layerBytes += region;
+    }
+    if (options.layers > kObjectByteLimit / layerBytes) {
+        throw Invalid("--layers", "makes the object exceed the 32-bit storage offset range");
+    }
+    const size_t maxBatch = *std::max_element(options.batchSizes.begin(), options.batchSizes.end());
+    if (maxBatch > std::numeric_limits<uint32_t>::max()) {
+        throw Invalid("--batch-size", "exceeds the 32-bit request entry range");
+    }
+    const uint64_t objectBytes = layerBytes * options.layers;
+    const size_t maxSlots = std::numeric_limits<size_t>::max() / objectBytes;
+    if (maxBatch > maxSlots / options.inflight) {
+        throw Invalid("--batch-size and --inflight-batches", "overflow the local buffer size");
+    }
+}
+
+void WritePercentile(std::ostream& out, const std::vector<uint64_t>& sorted, size_t percent)
+{
+    if (sorted.empty()) {
+        out << "null";
+        return;
+    }
+    const size_t rank = sorted.size() / 100 * percent + (sorted.size() % 100 * percent + 99) / 100;
+    out << static_cast<double>(sorted[rank - 1]) / kNsPerMs;
+}
+
+const char* JsonBool(bool value)
+{
+    return value ? "true" : "false";
+}
+
+}  // namespace
+
+const char* OperationName(Operation operation)
+{
+    switch (operation) {
+        case Operation::Put: return "put";
+        case Operation::Get: return "get";
+        case Operation::ExistsNative: return "exists-native";
+        case Operation::ExistsPerKey: return "exists-per-key";
+    }
+    throw std::logic_error("unknown benchmark operation");
+}
+
+void PrintUsage(std::ostream& out)
+{
+    out << "Usage: nids_kv_benchmark --operation OP --config PATH --endpoint PATH\n"
+        << "                         --deployment-label LABEL --output DIRECTORY [OPTIONS]\n"
+        << "\n"
+        << "Operations: put, get, exists-native (prefix), exists-per-key\n"
+        << "  --device ID              Ascend logical device (default 0)\n"
+        << "  --kvnsid ID              Override the 32-bit KV namespace\n"
+        << "  --batch-size N[,N...]    Logical keys per batch (default 16)\n"
+        << "  --inflight-batches N     Concurrent logical batches (default 1, EXISTS requires 1)\n"
+        << "  --layers N               Number of registered layers (default 4)\n"
+        << "  --region-bytes N[,N]     Bytes per K/V block in one layer (default 131072,131072)\n"
+        << "  --key-bytes 8|10         Key width supported by the peer (default 10)\n"
+        << "  --warmup-seconds SEC     Warmup duration (default 10)\n"
+        << "  --duration-seconds SEC   Measured duration (default 30)\n"
+        << "  --repeats N              Repeats per batch size (default 3)\n"
+        << "  --warmup-put-batches N   Warmup PUT batch limit (default 1)\n"
+        << "  --max-put-batches N      Measured PUT batch limit (default 4)\n"
+        << "  --exists-hit-ratio R     EXISTS fixture hit ratio in [0,1] (default 0.5)\n"
+        << "  --seed N                 Seed for payload and request ordering (default 42)\n"
+        << "  --wait-mode block|noblock  Device or Host polling (default block)\n"
+        << "  --cleanup                Delete keys written by this run after verification\n"
+        << "  --help                   Show this usage\n";
+}
+
+Options ParseOptions(int argc, char** argv)
+{
+    Options options;
+    bool haveOperation = false;
+    for (int index = 1; index < argc; ++index) {
+        const std::string_view option = argv[index];
+        if (option == "--cleanup") {
+            options.cleanup = true;
+            continue;
+        }
+        if (index + 1 == argc || std::string_view(argv[index + 1]).substr(0, 2) == "--") {
+            throw Invalid(option, "requires a value");
+        }
+        const std::string_view value = argv[++index];
+        if (option == "--operation") {
+            options.operation = ParseOperation(value);
+            haveOperation = true;
+        } else if (option == "--config") {
+            options.config = value;
+        } else if (option == "--endpoint") {
+            options.endpoint = value;
+        } else if (option == "--deployment-label") {
+            options.deploymentLabel = value;
+        } else if (option == "--output") {
+            options.output = value;
+        } else if (option == "--device") {
+            options.device = ParseUnsigned<uint32_t>(option, value);
+            if (options.device > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+                throw Invalid(option, "exceeds the logical device ID range");
+            }
+        } else if (option == "--kvnsid") {
+            options.kvnsid = ParseUnsigned<uint32_t>(option, value);
+        } else if (option == "--batch-size") {
+            options.batchSizes.clear();
+            for (size_t size : ParseSizes(option, value)) {
+                if (std::find(options.batchSizes.begin(), options.batchSizes.end(), size) ==
+                    options.batchSizes.end()) {
+                    options.batchSizes.push_back(size);
+                }
+            }
+        } else if (option == "--region-bytes") {
+            options.regionBytes = ParseSizes(option, value);
+        } else if (option == "--inflight-batches") {
+            options.inflight = ParseUnsigned<size_t>(option, value, 1);
+        } else if (option == "--layers") {
+            options.layers = ParseUnsigned<size_t>(option, value, 1);
+        } else if (option == "--repeats") {
+            options.repeats = ParseUnsigned<size_t>(option, value, 1);
+        } else if (option == "--warmup-put-batches") {
+            options.warmupPutBatches = ParseUnsigned<size_t>(option, value);
+        } else if (option == "--max-put-batches") {
+            options.maxPutBatches = ParseUnsigned<size_t>(option, value, 1);
+        } else if (option == "--key-bytes") {
+            options.keyBytes = ParseUnsigned<size_t>(option, value);
+            if (options.keyBytes != 8 && options.keyBytes != 10) {
+                throw Invalid(option, "must be 8 or 10");
+            }
+        } else if (option == "--warmup-seconds") {
+            options.warmupSeconds = ParseNumber(option, value);
+            if (options.warmupSeconds < 0) {
+                throw Invalid(option, "must be nonnegative");
+            }
+        } else if (option == "--duration-seconds") {
+            options.durationSeconds = ParseNumber(option, value);
+            if (options.durationSeconds <= 0) {
+                throw Invalid(option, "must be positive");
+            }
+        } else if (option == "--exists-hit-ratio") {
+            options.hitRatio = ParseNumber(option, value);
+            if (options.hitRatio < 0 || options.hitRatio > 1) {
+                throw Invalid(option, "must be in [0,1]");
+            }
+        } else if (option == "--seed") {
+            options.seed = ParseUnsigned<uint64_t>(option, value);
+        } else if (option == "--wait-mode") {
+            if (value != "block" && value != "noblock") {
+                throw Invalid(option, "must be block or noblock");
+            }
+            options.blockWait = value == "block";
+        } else {
+            throw Invalid(option, "is not a recognized option");
+        }
+    }
+    if (!haveOperation || options.config.empty() || options.endpoint.empty() ||
+        options.deploymentLabel.empty() || options.output.empty()) {
+        throw std::invalid_argument("--operation, --config, --endpoint, --deployment-label, and --output are required");
+    }
+    if (IsExists(options.operation) && options.inflight != 1) {
+        throw Invalid("--inflight-batches", "must be 1 for EXISTS operations");
+    }
+    ValidateSizes(options);
+    return options;
+}
+
+std::string JsonString(std::string_view value)
+{
+    constexpr char hex[] = "0123456789abcdef";
+    std::string result = "\"";
+    for (const char ch : value) {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (ch == '\\' || ch == '"') {
+            result += '\\';
+            result += ch;
+        } else if (byte < 0x20) {
+            result += "\\u00";
+            result += hex[byte >> 4];
+            result += hex[byte & 0x0F];
+        } else {
+            result += ch;
+        }
+    }
+    result += '"';
+    return result;
+}
+
+void WriteSample(std::ostream& out, const Sample& sample, const char* phase)
+{
+    out << "{\"phase\":" << JsonString(phase)
+        << ",\"batch\":" << sample.batch
+        << ",\"slot\":" << sample.slot
+        << ",\"first_task_id\":" << sample.firstTask
+        << ",\"start_ns\":" << sample.startNs
+        << ",\"latency_ns\":" << sample.latencyNs
+        << ",\"submit_ns\":" << sample.submitNs
+        << ",\"wait_ns\":" << sample.waitNs
+        << ",\"sdk_calls\":" << sample.sdkCalls
+        << ",\"request_entries\":" << sample.requestEntries
+        << ",\"keys\":" << sample.keys
+        << ",\"expected_exists_hits\":" << sample.expectedHits
+        << ",\"expected_prefix_hits\":" << sample.prefixHits
+        << ",\"observed_prefix_hits\":"
+        << (sample.observedPrefixHits ? std::to_string(*sample.observedPrefixHits) : "null")
+        << ",\"timeout\":" << JsonBool(sample.timeout)
+        << ",\"exists_mismatch\":" << JsonBool(sample.existsMismatch)
+        << ",\"ok\":" << JsonBool(sample.error.empty())
+        << ",\"error\":" << JsonString(sample.error) << "}\n";
+    if (!out) {
+        throw std::runtime_error("could not write benchmark sample");
+    }
+}
+
+void WriteSummary(const std::filesystem::path& path, const Options& options,
+                  size_t batchSize, size_t repeat, size_t objectBytes, const Window& window,
+                  bool verified, const std::string& error)
+{
+    std::vector<uint64_t> latencies;
+    latencies.reserve(window.samples.size());
+    uint64_t keys = 0;
+    uint64_t calls = 0;
+    uint64_t entries = 0;
+    uint64_t expectedHits = 0;
+    size_t timeouts = 0;
+    size_t mismatches = 0;
+    for (const Sample& sample : window.samples) {
+        timeouts += sample.timeout;
+        mismatches += sample.existsMismatch;
+        if (!sample.error.empty()) {
+            continue;
+        }
+        latencies.push_back(sample.latencyNs);
+        keys += sample.keys;
+        calls += sample.sdkCalls;
+        entries += sample.requestEntries;
+        expectedHits += sample.expectedHits;
+    }
+    std::sort(latencies.begin(), latencies.end());
+    const auto failed = window.samples.size() - latencies.size();
+    const double itemRate = window.seconds > 0 ? static_cast<double>(keys) / window.seconds : 0;
+    const double gibRate = IsExists(options.operation) ? 0 :
+                           itemRate * static_cast<double>(objectBytes) / kBytesPerGiB;
+
+    std::ofstream out(path);
+    out << std::setprecision(std::numeric_limits<double>::max_digits10)
+        << "{\n  \"backend\": \"nids\""
+        << ",\n  \"operation\": " << JsonString(OperationName(options.operation))
+        << ",\n  \"deployment_label\": " << JsonString(options.deploymentLabel)
+        << ",\n  \"repeat\": " << repeat
+        << ",\n  \"batch_size\": " << batchSize
+        << ",\n  \"inflight_batches\": " << options.inflight
+        << ",\n  \"object_bytes\": " << objectBytes
+        << ",\n  \"exists_hit_ratio\": " << options.hitRatio
+        << ",\n  \"elapsed_seconds\": " << window.seconds
+        << ",\n  \"batches\": " << window.samples.size()
+        << ",\n  \"successful_batches\": " << latencies.size()
+        << ",\n  \"failed_batches\": " << failed
+        << ",\n  \"successful_items\": " << keys
+        << ",\n  \"items_per_second\": " << itemRate
+        << ",\n  \"effective_gib_per_second\": " << gibRate
+        << ",\n  \"sdk_calls\": " << calls
+        << ",\n  \"request_entries\": " << entries
+        << ",\n  \"exists_hit_keys\": " << expectedHits
+        << ",\n  \"exists_mismatches\": " << mismatches
+        << ",\n  \"timeouts\": " << timeouts
+        << ",\n  \"verified\": " << JsonBool(verified)
+        << ",\n  \"error\": " << JsonString(error)
+        << ",\n  \"p50_ms\": ";
+    WritePercentile(out, latencies, 50);
+    out << ",\n  \"p95_ms\": ";
+    WritePercentile(out, latencies, 95);
+    out << ",\n  \"p99_ms\": ";
+    WritePercentile(out, latencies, 99);
+    out << "\n}\n";
+    out.close();
+    if (!out) {
+        throw std::runtime_error("could not write benchmark summary " + path.string());
+    }
+}
+
+}  // namespace nids_bench
