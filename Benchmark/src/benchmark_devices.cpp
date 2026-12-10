@@ -200,17 +200,25 @@ void AggregateRound(const Options& options, const path& group, const std::vector
     WorkerResult aggregate;
     std::string error;
     uint64_t startNs = 0;
+    const auto progress = [&](std::string_view phase) {
+        std::cout << "[round] workers=" << devices.size() << " batch_size=" << batch
+                  << " repeat=" << repeat << '/' << options.repeats << " phase=" << phase << std::endl;
+    };
     try {
+        progress("wait_for_workers");
         WaitForWorkers(children, round, "ready");
+        progress("measure");
         const auto start = Clock::now() + 500ms;
         startNs = std::chrono::duration_cast<std::chrono::nanoseconds>(start.time_since_epoch()).count();
         Publish(round / "start", std::to_string(startNs));
         WaitForWorkers(children, round, "drained");
+        progress(options.cleanup ? "verify_and_cleanup" : "verify");
         Publish(round / "verify");
         WaitForWorkers(children, round, "result");
         for (uint32_t device : devices) {
             auto result = ReadWorkerResult(WorkerPath(round, device, "result"));
-            if (!result.verified && error.empty()) error = DeviceName(device) + " did not verify";
+            if (!result.verified && error.empty()) error = DeviceName(device) + " did not verify, see " +
+                                                           DeviceName(device) + ".log";
             aggregate.seconds = std::max(aggregate.seconds, result.seconds);
             MergeStats(aggregate.stats, std::move(result.stats));
         }
@@ -225,9 +233,6 @@ void AggregateRound(const Options& options, const path& group, const std::vector
                  repeat, objectBytes, aggregate, error, startNs, devices);
     if (!aggregate.verified) throw std::runtime_error(error);
     Publish(round / "complete");
-    std::cout << "devices=" << devices.size() << " batch_size=" << batch << " repeat=" << repeat
-              << " successful_items=" << aggregate.stats.successfulKeys
-              << " elapsed_seconds=" << aggregate.seconds << " verified=true" << std::endl;
 }
 
 }  // namespace
@@ -238,6 +243,7 @@ int RunAllDevices(int argc, char** argv, const Options& options)
     if (!std::filesystem::create_directories(options.output)) {
         throw std::runtime_error("output directory already exists: " + options.output.string());
     }
+    PrintRunOptions(options, devices);
     const auto group = options.output / ".coordination";
     std::filesystem::create_directory(group);
     std::vector<Child> children;

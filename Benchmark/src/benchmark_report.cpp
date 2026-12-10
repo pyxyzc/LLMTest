@@ -6,8 +6,11 @@
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <limits>
+#include <numeric>
 #include <ostream>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -116,14 +119,28 @@ void ValidateSizes(const Options& options)
     }
 }
 
-void WritePercentile(std::ostream& out, const std::vector<uint64_t>& sorted, size_t percent)
+void WritePercentile(std::ostream& out, const std::vector<uint64_t>& sorted, size_t percent,
+                     const char* empty = "null")
 {
     if (sorted.empty()) {
-        out << "null";
+        out << empty;
         return;
     }
     const size_t rank = sorted.size() / 100 * percent + (sorted.size() % 100 * percent + 99) / 100;
     out << static_cast<double>(sorted[rank - 1]) / kNsPerMs;
+}
+
+template <typename T>
+void WriteList(std::ostream& out, const std::vector<T>& values)
+{
+    out << '[';
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (i != 0) {
+            out << ", ";
+        }
+        out << values[i];
+    }
+    out << ']';
 }
 
 const char* JsonBool(bool value)
@@ -170,6 +187,40 @@ void PrintUsage(std::ostream& out)
         << "  --wait-mode block|noblock  Device or Host polling (default block)\n"
         << "  --cleanup                Delete keys written by this run after verification\n"
         << "  --help                   Show this usage\n";
+}
+
+void PrintRunOptions(const Options& options, const std::vector<uint32_t>& devices)
+{
+    const uint64_t layerBytes = std::accumulate(options.regionBytes.begin(),
+                                               options.regionBytes.end(), uint64_t{0});
+    std::ostringstream out;
+    out << "[config] operation=" << OperationName(options.operation)
+        << " backend=nids deployment=" << JsonString(options.deploymentLabel) << " devices=";
+    WriteList(out, devices);
+    out << " workers=" << devices.size() << '\n'
+        << "[config] client_config=" << JsonString(options.config)
+        << " endpoint_config=" << JsonString(options.endpoint)
+        << " output=" << JsonString(options.output.string()) << '\n'
+        << "[config] batch_sizes=";
+    WriteList(out, options.batchSizes);
+    out << " inflight_per_device=" << options.inflight
+        << " layers=" << options.layers << " region_bytes=";
+    WriteList(out, options.regionBytes);
+    out << " object_bytes=" << layerBytes * options.layers << " key_bytes=" << options.keyBytes << '\n'
+        << "[config] warmup_s=" << options.warmupSeconds << " duration_s=" << options.durationSeconds
+        << " repeats=" << options.repeats << " wait_mode=" << (options.blockWait ? "block" : "noblock")
+        << " seed=" << options.seed << " cleanup=" << JsonBool(options.cleanup);
+    if (options.kvnsid) {
+        out << " kvnsid_override=" << *options.kvnsid;
+    }
+    if (options.operation == Operation::Put) {
+        out << " warmup_put_batches=" << options.warmupPutBatches
+            << " max_put_batches=" << options.maxPutBatches;
+    }
+    if (IsExists(options.operation)) {
+        out << " exists_hit_ratio=" << options.hitRatio;
+    }
+    std::cout << out.str() << '\n' << std::flush;
 }
 
 Options ParseOptions(int argc, char** argv)
@@ -456,11 +507,8 @@ void WriteSummary(const std::filesystem::path& path, const Options& options,
         out << ",\n  \"measurement_start_monotonic_ns\": \"" << measurementStartNs << '"';
     }
     if (!devices.empty()) {
-        out << ",\n  \"devices\": [" << devices.front();
-        for (size_t i = 1; i < devices.size(); ++i) {
-            out << ", " << devices[i];
-        }
-        out << ']';
+        out << ",\n  \"devices\": ";
+        WriteList(out, devices);
     }
     out << ",\n  \"p50_ms\": ";
     WritePercentile(out, latencies, 50);
@@ -473,6 +521,26 @@ void WriteSummary(const std::filesystem::path& path, const Options& options,
     if (!out) {
         throw std::runtime_error("could not write benchmark summary " + path.string());
     }
+
+    std::ostringstream line;
+    line << std::fixed << std::setprecision(3)
+         << "[result] batch_size=" << batchSize << " repeat=" << repeat
+         << " workers=" << (devices.empty() ? 1 : devices.size()) << " elapsed_s=" << result.seconds
+         << " successful_batches=" << latencies.size() << " failed_batches=" << failed
+         << " successful_items=" << stats.successfulKeys << " timeouts=" << stats.timeouts
+         << " exists_mismatches=" << stats.existsMismatches
+         << " sdk_calls=" << stats.sdkCalls << " request_entries=" << stats.requestEntries << '\n'
+         << "[result] keys/s=" << itemRate << " logical_GiB/s=" << gibRate << " p50_ms=";
+    WritePercentile(line, latencies, 50, "n/a");
+    line << " p95_ms=";
+    WritePercentile(line, latencies, 95, "n/a");
+    line << " p99_ms=";
+    WritePercentile(line, latencies, 99, "n/a");
+    line << " verified=" << JsonBool(result.verified) << " report=" << JsonString(path.string());
+    if (!error.empty()) {
+        line << " error=" << JsonString(error);
+    }
+    std::cout << line.str() << '\n' << std::flush;
 }
 
 }  // namespace nids_bench

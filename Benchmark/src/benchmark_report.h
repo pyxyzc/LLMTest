@@ -83,6 +83,7 @@ struct WorkerResult {
 
 Options ParseOptions(int argc, char** argv);
 void PrintUsage(std::ostream& out);
+void PrintRunOptions(const Options& options, const std::vector<uint32_t>& devices);
 const char* OperationName(Operation operation);
 void WriteSample(std::ostream& out, const Sample& sample, const char* phase);
 WindowStats Summarize(const Window& window);

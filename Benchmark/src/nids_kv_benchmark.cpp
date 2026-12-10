@@ -171,7 +171,15 @@ public:
         Window warmup, measured;
         std::optional<Clock::time_point> measurementStart;
         std::string error;
+        std::string_view phase;
+        const auto progress = [&](std::string_view next) {
+            phase = next;
+            std::cout << "[round] device=" << options_.device << " batch_size=" << batch
+                      << " repeat=" << repeat << '/' << options_.repeats
+                      << " phase=" << phase << std::endl;
+        };
         try {
+            progress("prepare");
             if (put) {
                 for (size_t slot = 0; slot < options_.inflight; ++slot) Fill(slot, batch, false);
                 if (options_.warmupSeconds > 0) {
@@ -198,6 +206,7 @@ public:
             }
 
             std::vector<std::vector<size_t>> lastRead(options_.inflight);
+            if (options_.warmupSeconds > 0 && (!put || !warmupKeys.empty())) progress("warmup");
             warmup = Measure(batch, options_.warmupSeconds, warmupKeys, fixtures,
                              repeat, true, lastRead);
             CheckWindow(warmup, "warmup");
@@ -206,13 +215,16 @@ public:
                 for (size_t slot = 0; slot < options_.inflight; ++slot) Fill(slot, batch, true);
             }
             lastRead.assign(options_.inflight, {});
+            progress(options_.workerGroup.empty() ? "measure" : "wait_for_measurement");
             measurementStart = BeginMeasurement(options_, batch, repeat);
+            phase = "measure";
             measured = Measure(batch, options_.durationSeconds, measuredKeys, fixtures,
                                repeat, false, lastRead, measurementStart);
             EndMeasurement(options_, batch, repeat);
             CheckWindow(measured, "measurement");
             if (measured.samples.empty()) throw std::runtime_error("measurement completed zero batches");
 
+            progress("verify");
             if (put) {
                 const auto order = NaturalOrder(batch);
                 for (const auto& sample : measured.samples) {
@@ -226,6 +238,7 @@ public:
                 }
             }
             if (options_.cleanup) {
+                progress("cleanup");
                 if (put) {
                     for (const auto& sample : warmup.samples) Delete(warmupKeys[sample.batch]);
                     for (const auto& sample : measured.samples) Delete(measuredKeys[sample.batch]);
@@ -234,7 +247,7 @@ public:
                 }
             }
         } catch (const std::exception& failure) {
-            error = failure.what();
+            error = std::string(phase) + ": " + failure.what();
         }
 
         for (const auto& sample : warmup.samples) WriteSample(samples, sample, "warmup");
@@ -244,9 +257,6 @@ public:
         const uint64_t measurementStartNs = measurementStart ? Ns(measurementStart->time_since_epoch()) : 0;
         WriteSummary(directory / ("summary-" + std::to_string(repeat) + ".json"), options_,
                      batch, repeat, ObjectBytes(), result, error, measurementStartNs);
-        std::cout << "batch_size=" << batch << " repeat=" << repeat << " measured_batches="
-                  << measured.samples.size() << " elapsed_seconds=" << measured.seconds
-                  << " verified=" << std::boolalpha << error.empty() << std::endl;
         PublishWorkerResult(options_, batch, repeat, result);
         if (!error.empty()) throw std::runtime_error(error);
     }
@@ -660,8 +670,15 @@ void Run(const Options& options)
                                Ns(Clock::now().time_since_epoch()) ^ static_cast<uint64_t>(getpid()));
     const auto kvnsid = options.kvnsid.value_or(config.kvnsid);
     WriteConfig(options, config, runId, kvnsid, objectBytes, 0);
-    std::cout << "deployment=" << options.deploymentLabel << " pid=" << getpid()
-              << " device=" << options.device << " kvnsid=" << kvnsid << std::endl;
+    PrintRunOptions(options, {options.device});
+    std::cout << "[device] device=" << options.device << " pid=" << getpid() << " kvnsid=" << kvnsid
+              << " phase=connect oob=" << (config.oobTransport == XRT_OOB_TRANSPORT_RASOCKET ? "rasocket" : "tcp")
+              << " peers=" << config.ipConfigs.size() << '\n';
+    for (const auto& endpoint : config.ipConfigs) {
+        std::cout << "[endpoint] local_ip=" << endpoint.localIp << " server_ip=" << endpoint.serverIp
+                  << " port=" << endpoint.port << '\n';
+    }
+    std::cout << std::flush;
 
     DeviceSession device;
     device.Init(options.device, options.regionBytes, options.layers, maxBatch * options.inflight);
@@ -674,6 +691,9 @@ void Run(const Options& options)
                                         cellLimit / options.inflight});
     if (entryLimit == 0) throw std::runtime_error("no task entries fit negotiated flow-control limits");
     WriteConfig(options, config, runId, kvnsid, objectBytes, entryLimit);
+    std::cout << "[device] device=" << options.device << " phase=ready qp_count=" << rdma_kv::aiv_qp_count()
+              << " effective_entries_per_ip=" << peerLimit << " effective_entries_per_qp=" << qpLimit
+              << " entries_per_task_limit=" << entryLimit << std::endl;
     Benchmark benchmark(options, device, kvnsid, entryLimit, runId, maxBatch);
     for (size_t batch : options.batchSizes) {
         for (size_t repeat = 1; repeat <= options.repeats; ++repeat) benchmark.RunRepeat(batch, repeat);
