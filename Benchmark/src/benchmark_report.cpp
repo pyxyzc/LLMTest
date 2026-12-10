@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -80,6 +81,12 @@ bool IsExists(Operation op)
     return op == Operation::ExistsNative || op == Operation::ExistsPerKey;
 }
 
+std::string ConfigPathFromEnvironment(const char* name, std::string fallback)
+{
+    const char* value = std::getenv(name);
+    return value != nullptr && *value != '\0' ? std::string(value) : std::move(fallback);
+}
+
 void ValidateSizes(const Options& options)
 {
     if (options.regionBytes.size() > 2) {
@@ -139,10 +146,12 @@ const char* OperationName(Operation operation)
 
 void PrintUsage(std::ostream& out)
 {
-    out << "Usage: nids_kv_benchmark --operation OP --config PATH --endpoint PATH\n"
-        << "                         --deployment-label LABEL --output DIRECTORY [OPTIONS]\n"
+    out << "Usage: nids_kv_benchmark [--backend nids] --operation OP --output DIRECTORY [OPTIONS]\n"
         << "\n"
         << "Operations: put, get, exists-native (prefix), exists-per-key\n"
+        << "  --config PATH            Client config (RDMA_KV_CONFIG or ./rdma_example.cfg)\n"
+        << "  --endpoint PATH          Endpoint config (RDMA_KV_ENDPOINT_CONFIG or rdma_endpoint.cfg beside Client config)\n"
+        << "  --deployment-label TEXT  Deployment metadata for the report (optional)\n"
         << "  --device ID|all_devices  Ascend logical device (default 0) or all configured devices\n"
         << "  --kvnsid ID              Override the 32-bit KV namespace\n"
         << "  --batch-size N[,N...]    Logical keys per batch (default 16)\n"
@@ -176,12 +185,16 @@ Options ParseOptions(int argc, char** argv)
             throw Invalid(option, "requires a value");
         }
         const std::string_view value = argv[++index];
-        if (option == "--operation") {
+        if (option == "--backend") {
+            if (value != "nids") throw Invalid(option, "must be nids");
+        } else if (option == "--operation") {
             options.operation = ParseOperation(value);
             haveOperation = true;
         } else if (option == "--config") {
+            if (value.empty()) throw Invalid(option, "requires a nonempty path");
             options.config = value;
         } else if (option == "--endpoint") {
+            if (value.empty()) throw Invalid(option, "requires a nonempty path");
             options.endpoint = value;
         } else if (option == "--deployment-label") {
             options.deploymentLabel = value;
@@ -250,9 +263,15 @@ Options ParseOptions(int argc, char** argv)
             throw Invalid(option, "is not a recognized option");
         }
     }
-    if (!haveOperation || options.config.empty() || options.endpoint.empty() ||
-        options.deploymentLabel.empty() || options.output.empty()) {
-        throw std::invalid_argument("--operation, --config, --endpoint, --deployment-label, and --output are required");
+    if (!haveOperation || options.output.empty()) {
+        throw std::invalid_argument("--operation and --output are required");
+    }
+    if (options.config.empty()) {
+        options.config = ConfigPathFromEnvironment("RDMA_KV_CONFIG", "rdma_example.cfg");
+    }
+    if (options.endpoint.empty()) {
+        const auto sibling = std::filesystem::path(options.config).parent_path() / "rdma_endpoint.cfg";
+        options.endpoint = ConfigPathFromEnvironment("RDMA_KV_ENDPOINT_CONFIG", sibling.string());
     }
     if (IsExists(options.operation) && options.inflight != 1) {
         throw Invalid("--inflight-batches", "must be 1 for EXISTS operations");

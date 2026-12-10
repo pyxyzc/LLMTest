@@ -2,6 +2,22 @@
 
 `nids_kv_benchmark` 用 Ascend NPU 测量 NIDS Client SDK 的 PUT、GET 和 EXISTS。工作负载参考 vLLM `feature_nids` 分支的 `od_kv_storage` connector，将每层 K/V 注册为独立 MR。同一个逻辑键包含所有层的 K/V 数据，按层排列存储。单个数据分片最多 128 KiB，`--region-bytes` 中的大小须为 512 B 的倍数。[benchmark 源码](../src/nids_kv_benchmark.cpp)
 
+## 快速开始
+
+构建完成后，在 `LLMTest/Benchmark` 使用已有的 `rdma_example.cfg` 和同目录的 `rdma_endpoint.cfg`。
+
+```bash
+export RDMA_KV_CONFIG=/path/to/rdma_example.cfg
+./build/nids_kv_benchmark --backend nids --operation get \
+  --device all_devices --batch-size 1,4,16 --output results/nids-get-8npu
+```
+
+运行必须指定 `--operation` 和一个新目录作为 `--output`。`--backend` 默认是 `nids`，`--deployment-label` 可用于记录部署名称。主配置依次取 `--config`、`RDMA_KV_CONFIG`、当前目录的 `rdma_example.cfg`。端点配置依次取 `--endpoint`、`RDMA_KV_ENDPOINT_CONFIG`、所选主配置同目录的 `rdma_endpoint.cfg`。
+
+`--device all_devices` 按端点配置中的 `dpu_config` 卡号去重，为每张卡并行启动一个进程。配置包含 0–7，且这些 NPU 对当前进程可见时，上述命令运行八卡 GET。每轮等待所有卡完成准备和预热后按同一个单调时钟起点开始测量，排空在途任务后再进行测后校验。GET 会向配置中的 namespace 预写测试键，指定 `--cleanup` 可在校验通过后删除本轮测试键。`--batch-size`、`--inflight-batches` 和 PUT 批数上限均按卡生效。
+
+`results/nids-get-8npu/batch-1/summary-1.json` 给出八卡在批大小为 1 时第一轮的总吞吐和合并后的延迟分位数。`device-0/` 至 `device-7/` 保存各卡结果，同级的 `device-0.log` 至 `device-7.log` 保存各卡日志。任一卡失败时，命令返回非零退出码。汇总的计时口径见 [结果解读](results.md#多卡汇总)。
+
 ## 构建
 
 在 Ascend Linux 主机上，benchmark 构建需要 CANN、CMake ≥ 3.14、支持 C++17 的宿主编译器和已安装的 NIDS SDK。从 `nids_aiv_roce` 源码构建 SDK 时使用 Bisheng。已有 SDK 时，加载 Ascend 环境并将 `NIDS_SDK` 指向相应的安装目录。
@@ -63,25 +79,6 @@ cmake --build build -j
 每种批大小先预写测试键并读回，随后预热 2 秒、测量 5 秒。停止发批后，程序会等在飞任务收尾。`--cleanup` 在该轮测量及数据校验通过后删除本轮写入的测试键。测量或校验失败时，测试键会保留，`keys.jsonl` 可用于查找计划写入的键。
 
 打开 `results/nids-real-get-sweep/` 下的 `batch-1/summary-1.json`、`batch-4/summary-1.json` 和 `batch-16/summary-1.json`。先确认 `verified` 为 `true`，再比较 `items_per_second`、`effective_gib_per_second` 和 `p99_ms`。如果从 batch 4 增大到 batch 16 后吞吐提升有限而 p99 上升明显，可以围绕 batch 4 增加重复轮次。字段口径、故障定位和 GIDS 对照见 [结果解读](results.md)。
-
-## 八卡并行 GET
-
-在 `LLMTest/Benchmark` 运行以下命令，沿用现有的 `rdma_example.cfg` 和 `rdma_endpoint.cfg`。当可见的 NPU 逻辑编号为 0–7，且 endpoint 文件包含这些编号的 `dpu_config` 时，`--device all_devices` 会按卡号去重，为每张卡并行启动一个进程。
-
-```bash
-./build/nids_kv_benchmark \
-  --config /path/to/rdma_example.cfg \
-  --endpoint /path/to/rdma_endpoint.cfg \
-  --device all_devices --deployment-label real-shelf-eight-npu \
-  --operation get --batch-size 1 --inflight-batches 1 \
-  --layers 4 --region-bytes 131072,131072 \
-  --warmup-seconds 2 --duration-seconds 10 --repeats 1 \
-  --cleanup --output results/nids-get-8npu
-```
-
-将两个配置路径换成已有文件路径，`--output` 使用一个新目录。每个批大小和轮次都等所有卡完成准备及预热，再按同一个单调时钟起点开始测量。各卡排空在途任务后，再执行本轮的测后校验与清理。`--batch-size`、`--inflight-batches` 和 PUT 批数上限均按卡生效。
-
-`results/nids-get-8npu/batch-1/summary-1.json` 给出本轮八卡总吞吐和合并后的延迟分位数。`device-0/` 至 `device-7/` 分别保存各卡结果，同级的 `device-0.log` 至 `device-7.log` 保存各卡日志。任一卡失败时，整个命令返回非零退出码。汇总的计时口径见 [结果解读](results.md#多卡汇总)。
 
 ## 用 NIDS 仓内 mock 联调
 

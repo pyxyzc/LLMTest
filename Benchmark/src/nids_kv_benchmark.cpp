@@ -598,7 +598,8 @@ void WriteConfig(const Options& options, const rdma_kv::KvConfig& config, uint64
                  uint32_t kvnsid, size_t objectBytes, size_t entryLimit)
 {
     auto file = OpenOutput(options.output / "config.json");
-    file << "{\n  \"sdk\":\"NIDS\",\n  \"operation\":" << JsonString(OperationName(options.operation))
+    file << "{\n  \"sdk\":\"NIDS\",\n  \"backend\":\"nids\",\n  \"operation\":"
+         << JsonString(OperationName(options.operation))
          << ",\n  \"deployment_label\":" << JsonString(options.deploymentLabel)
          << ",\n  \"client_config\":" << JsonString(options.config)
          << ",\n  \"endpoint_config\":" << JsonString(options.endpoint)
