@@ -16,6 +16,8 @@ export RDMA_KV_CONFIG=/path/to/rdma_example.cfg
 
 `--device all_devices` 按端点配置中的 `dpu_config` 卡号去重，为每张卡并行启动一个进程。配置包含 0–7，且这些 NPU 对当前进程可见时，上述命令运行八卡 GET。每轮等待所有卡完成准备和预热后按同一个单调时钟起点开始测量，排空在途任务后再进行测后校验。GET 会向配置中的 namespace 预写测试键，指定 `--cleanup` 可在校验通过后删除本轮测试键。`--batch-size`、`--inflight-batches` 和 PUT 批数上限均按卡生效。
 
+加 `--workers N` 可按逻辑卡号从小到大选择前 N 张卡。例如 `--device all_devices --workers 4` 用配置中卡号最小的四张卡参加同一轮汇总。省略 `--workers` 时使用配置中的全部卡。`--device 3` 单独运行 3 号卡。`--inflight-batches` 控制每个 worker 内的在飞批数。
+
 `results/nids-get-8npu/batch-1/summary-1.json` 给出八卡在批大小为 1 时第一轮的总吞吐和合并后的延迟分位数。`device-0/` 至 `device-7/` 保存各卡结果，同级的 `device-0.log` 至 `device-7.log` 保存各卡日志。任一卡失败时，命令返回非零退出码。汇总的计时口径见 [结果解读](results.md#多卡汇总)。
 
 ## 构建

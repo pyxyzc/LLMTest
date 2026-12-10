@@ -106,7 +106,14 @@ std::vector<uint32_t> ConfiguredDevices(const Options& options)
     }
     if (endpoint.bad()) throw std::runtime_error("could not read endpoint config: " + options.endpoint);
     if (devices.empty()) throw std::runtime_error("--device all_devices requires dpu_config[device_id] entries");
-    for (uint32_t device : devices) {
+    const size_t count = options.workers.value_or(devices.size());
+    if (count > devices.size()) {
+        throw std::runtime_error("--workers requests " + std::to_string(count) + " devices, endpoint has " +
+                                 std::to_string(devices.size()) + " configured device IDs");
+    }
+    std::vector<uint32_t> selected(devices.begin(), devices.end());
+    selected.resize(count);
+    for (uint32_t device : selected) {
         if (device > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
             throw std::runtime_error("endpoint device ID exceeds the ACL logical device range");
         }
@@ -119,7 +126,7 @@ std::vector<uint32_t> ConfiguredDevices(const Options& options)
             throw std::runtime_error("--inflight-batches exceeds Client stripe_count");
         }
     }
-    return {devices.begin(), devices.end()};
+    return selected;
 }
 
 Child Launch(int argc, char** argv, const path& group, const path& output, uint32_t device)
@@ -129,10 +136,12 @@ Child Launch(int argc, char** argv, const path& group, const path& output, uint3
     std::string log = (output / (DeviceName(device) + ".log")).string();
     std::string groupPath = group.string();
     char groupOption[] = "--worker-group";
+    char singleWorker[] = "1";
     std::vector<char*> args(argv, argv + argc);
     for (int i = 1; i + 1 < argc; ++i) {
         const std::string_view arg = args[i];
         if (arg == "--device") args[++i] = id.data();
+        else if (arg == "--workers") args[++i] = singleWorker;
         else if (arg == "--output") args[++i] = childOutput.data();
     }
     args.insert(args.end(), {groupOption, groupPath.data(), nullptr});

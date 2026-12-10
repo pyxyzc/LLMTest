@@ -153,6 +153,7 @@ void PrintUsage(std::ostream& out)
         << "  --endpoint PATH          Endpoint config (RDMA_KV_ENDPOINT_CONFIG or rdma_endpoint.cfg beside Client config)\n"
         << "  --deployment-label TEXT  Deployment metadata for the report (optional)\n"
         << "  --device ID|all_devices  Ascend logical device (default 0) or all configured devices\n"
+        << "  --workers N              Use the first N configured devices in all_devices mode\n"
         << "  --kvnsid ID              Override the 32-bit KV namespace\n"
         << "  --batch-size N[,N...]    Logical keys per batch (default 16)\n"
         << "  --inflight-batches N     Concurrent logical batches (default 1, EXISTS requires 1)\n"
@@ -208,6 +209,8 @@ Options ParseOptions(int argc, char** argv)
                     throw Invalid(option, "exceeds the logical device ID range");
                 }
             }
+        } else if (option == "--workers") {
+            options.workers = ParseUnsigned<size_t>(option, value, 1);
         } else if (option == "--worker-group") {
             options.workerGroup = value;
         } else if (option == "--kvnsid") {
@@ -278,6 +281,9 @@ Options ParseOptions(int argc, char** argv)
     }
     if (options.allDevices && !options.workerGroup.empty()) {
         throw Invalid("--worker-group", "requires a single logical device");
+    }
+    if (!options.allDevices && options.workers.value_or(1) != 1) {
+        throw Invalid("--workers", "requires --device all_devices when greater than 1");
     }
     ValidateSizes(options);
     return options;

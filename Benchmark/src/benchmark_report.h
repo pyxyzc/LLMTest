@@ -21,6 +21,7 @@ struct Options {
     std::filesystem::path output;
     uint32_t device = 0;
     bool allDevices = false;
+    std::optional<size_t> workers;
     std::filesystem::path workerGroup;
     std::optional<uint32_t> kvnsid;
     std::vector<size_t> batchSizes{16};
